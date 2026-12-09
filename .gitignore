@@ -1,0 +1,36 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local databases and exports
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# JavaScript / Cloudflare tooling
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Build and test output
+dist/
+coverage/
+*.log
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
