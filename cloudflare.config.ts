@@ -10,6 +10,8 @@ export default defineConfig({
 			DB: bindings.d1({ name: "watchlog-db" }),
 			INGEST_TOKEN: bindings.secret(),
 			OPERATOR_TOKEN: bindings.secret(),
+			INGEST_ACTOR: bindings.secret(),
+			INGEST_CLIENT_ID: bindings.secret(),
 		},
 	},
 });

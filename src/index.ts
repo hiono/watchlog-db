@@ -156,8 +156,9 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 	}
 
 	const runId = newId("run");
+	const actor = input.client_name === "operator" ? "operator" : ((env as unknown as Row).INGEST_ACTOR as string) || "ingest_client";
 	const clientId =
-		input.client_name === "operator" ? "client_operator" : "client_ingest";
+		input.client_name === "operator" ? "client_operator" : ((env as unknown as Row).INGEST_CLIENT_ID as string) || "client_ingest";
 	const statements: D1PreparedStatement[] = [
 		env.DB.prepare(
 			`INSERT INTO ingest_runs
@@ -175,8 +176,8 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 			input.client_name,
 			input.client_version ?? null,
 			input.idempotency_key ?? null,
-			input.client_name,
-			input.client_name,
+			actor,
+			actor,
 		),
 	];
 
@@ -212,8 +213,8 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 				candidate.provider_title_external_id,
 				candidate.provider_title_url ?? null,
 				candidate.provider_title,
-				input.client_name,
-				input.client_name,
+				actor,
+				actor,
 			),
 			env.DB.prepare(
 				`INSERT INTO provider_episodes
@@ -239,8 +240,8 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 				candidate.provider_episode_title,
 				candidate.episode_no ?? null,
 				candidate.duration_seconds ?? null,
-				input.client_name,
-				input.client_name,
+				actor,
+				actor,
 				providerCode,
 				candidate.provider_title_external_id,
 			),
@@ -256,7 +257,7 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 				newId("obs"),
 				runId,
 				candidate.duration_seconds ?? null,
-				input.client_name,
+				actor,
 				providerCode,
 				candidate.provider_title_external_id,
 				candidate.provider_episode_external_id,
@@ -273,7 +274,7 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 				payloadHash,
 				normalized,
 				runId,
-				input.client_name,
+				actor,
 			),
 			env.DB.prepare(
 				`INSERT INTO final_assessments
@@ -295,8 +296,8 @@ async function ingestFinalCandidates(request: Request): Promise<Response> {
 				newId("final"),
 				candidate.candidate_kind,
 				JSON.stringify(evidence),
-				input.client_name,
-				input.client_name,
+				actor,
+				actor,
 				providerCode,
 				candidate.provider_title_external_id,
 				candidate.provider_episode_external_id,
@@ -401,6 +402,255 @@ async function listFinalCandidates(request: Request): Promise<Response> {
 	return json({ ok: true, candidates: result.results });
 }
 
+
+// ---- operator API ----
+type Row = Record<string, unknown>;
+const MEDIA_TYPES = ["series", "movie", "special", "other"];
+const CYCLE_STATUSES = ["want", "watching", "completed", "paused", "dropped"];
+const EDITION_KINDS = ["original", "broadcast", "streaming", "theatrical", "other"];
+const TOTAL_STATUSES = ["unknown", "planned", "confirmed"];
+
+function normalizeTitle(value: string): string {
+	return value.normalize("NFKC").toLowerCase().replace(/[\s　・:：\-—–~〜!！?？「」『』【】()（）[\]]/g, "");
+}
+function validDate(value: unknown): value is string {
+	return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
+}
+async function readJson(request: Request): Promise<Row | null> {
+	try { const v = await request.json(); return isRecord(v) ? v : null; } catch { return null; }
+}
+function audit(entityType: string, entityId: string, action: string, after: unknown): D1PreparedStatement {
+	return env.DB.prepare(
+		`INSERT INTO audit_log (id, entity_type, entity_id, action, actor, after_json)
+		 VALUES (?, ?, ?, ?, 'operator', ?)`,
+	).bind(newId("audit"), entityType, entityId, action, JSON.stringify(after ?? {}));
+}
+function outbox(entityType: string, entityId: string): D1PreparedStatement {
+	return env.DB.prepare(
+		`INSERT INTO outbox_events (id, event_type, entity_type, entity_id, payload_json, created_by, updated_by)
+		 VALUES (?, 'projection_requested', ?, ?, '{}', 'operator', 'operator')`,
+	).bind(newId("outbox"), entityType, entityId);
+}
+async function operator(request: Request): Promise<boolean> {
+	return authorized(request, env.OPERATOR_TOKEN);
+}
+
+async function searchWorks(request: Request, url: URL): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const query = url.searchParams.get("query") ?? "";
+	const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 50) || 50, 1), 200);
+	const like = `%${normalizeTitle(query)}%`;
+	const result = await env.DB.prepare(
+		`SELECT w.id, w.media_type, w.canonical_title, w.original_title, w.first_release_year,
+		        e.id AS edition_id, e.label AS edition_label, e.total_episodes, e.total_status, e.official_url,
+		        vc.id AS cycle_id, vc.cycle_no, vc.status, vc.current_episode_no, vc.completed_on
+		 FROM works w
+		 LEFT JOIN editions e ON e.work_id = w.id AND e.archived_at IS NULL
+		 LEFT JOIN viewing_cycles vc ON vc.work_id = w.id AND vc.archived_at IS NULL
+		   AND (vc.edition_id IS NULL OR vc.edition_id = e.id)
+		 WHERE w.archived_at IS NULL AND (? = '' OR w.normalized_title LIKE ? OR w.canonical_title LIKE ?)
+		 ORDER BY w.canonical_title, vc.cycle_no LIMIT ?`,
+	).bind(query, like, `%${query}%`, limit).all();
+	return json({ ok: true, works: result.results });
+}
+
+async function createWork(request: Request): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body || typeof body.title !== "string" || !body.title.trim()) return json({ error: "invalid_title" }, 400);
+	const mediaType = typeof body.media_type === "string" ? body.media_type : "series";
+	if (!MEDIA_TYPES.includes(mediaType)) return json({ error: "invalid_media_type" }, 400);
+	const normalized = normalizeTitle(body.title);
+	if (body.force_new !== true) {
+		const existing = await env.DB.prepare(
+			"SELECT id, media_type, canonical_title FROM works WHERE normalized_title = ? AND media_type = ? AND archived_at IS NULL",
+		).bind(normalized, mediaType).all();
+		if (existing.results.length) return json({ error: "duplicate_candidates", candidates: existing.results }, 409);
+	}
+	const id = newId("work");
+	const editionId = newId("edition");
+	const statements = [
+		env.DB.prepare(
+			`INSERT INTO works (id, media_type, canonical_title, normalized_title, original_title, first_release_year, notes, created_by, updated_by)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'operator', 'operator')`,
+		).bind(id, mediaType, body.title.trim(), normalized,
+			typeof body.original_title === "string" ? body.original_title : null,
+			Number.isInteger(body.first_release_year) ? body.first_release_year : null,
+			typeof body.notes === "string" ? body.notes : null),
+	];
+	if (body.create_edition !== false) {
+		statements.push(env.DB.prepare(
+			`INSERT INTO editions (id, work_id, label, edition_kind, total_episodes, total_status, official_url, total_source_url, total_verified_at, created_by, updated_by)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator', 'operator')`,
+		).bind(editionId, id,
+			typeof body.edition_label === "string" ? body.edition_label : "default",
+			EDITION_KINDS.includes(String(body.edition_kind)) ? body.edition_kind : "other",
+			Number.isInteger(body.total_episodes) ? body.total_episodes : null,
+			TOTAL_STATUSES.includes(String(body.total_status)) ? body.total_status : (Number.isInteger(body.total_episodes) ? "confirmed" : "unknown"),
+			typeof body.official_url === "string" ? body.official_url : null,
+			typeof body.total_source_url === "string" ? body.total_source_url : null,
+			Number.isInteger(body.total_episodes) ? new Date().toISOString() : null));
+	}
+	statements.push(audit("work", id, "created", body), outbox("work", id));
+	await env.DB.batch(statements);
+	return json({ ok: true, work_id: id, edition_id: body.create_edition === false ? null : editionId }, 201);
+}
+
+async function patchWork(request: Request, id: string): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body) return json({ error: "invalid_json" }, 400);
+	const sets: string[] = []; const values: unknown[] = [];
+	if (typeof body.title === "string" && body.title.trim()) { sets.push("canonical_title = ?", "normalized_title = ?"); values.push(body.title.trim(), normalizeTitle(body.title)); }
+	if (typeof body.media_type === "string" && MEDIA_TYPES.includes(body.media_type)) { sets.push("media_type = ?"); values.push(body.media_type); }
+	if (body.original_title === null || typeof body.original_title === "string") { sets.push("original_title = ?"); values.push(body.original_title); }
+	if (body.first_release_year === null || Number.isInteger(body.first_release_year)) { sets.push("first_release_year = ?"); values.push(body.first_release_year); }
+	if (body.notes === null || typeof body.notes === "string") { sets.push("notes = ?"); values.push(body.notes); }
+	if (body.archived === true) sets.push("archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
+	if (!sets.length) return json({ error: "no_changes" }, 400);
+	const result = await env.DB.prepare(
+		`UPDATE works SET ${sets.join(", ")}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_by = 'operator', row_version = row_version + 1 WHERE id = ? AND archived_at IS NULL`,
+	).bind(...values, id).run();
+	if (!result.meta.changes) return json({ error: "not_found" }, 404);
+	await env.DB.batch([audit("work", id, "updated", body), outbox("work", id)]);
+	return json({ ok: true, work_id: id });
+}
+
+async function mergeWork(request: Request, id: string): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	const into = body && typeof body.into_work_id === "string" ? body.into_work_id : "";
+	if (!into || into === id) return json({ error: "invalid_into_work_id" }, 400);
+	const target = await env.DB.prepare("SELECT id FROM works WHERE id = ? AND archived_at IS NULL").bind(into).first();
+	if (!target) return json({ error: "target_not_found" }, 404);
+	await env.DB.batch([
+		env.DB.prepare("PRAGMA defer_foreign_keys = ON"),
+		env.DB.prepare("UPDATE editions SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE seasons SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE viewing_cycles SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE work_aliases SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE provider_titles SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE registrations SET work_id = ?, updated_by = 'operator' WHERE work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE match_candidates SET candidate_work_id = ?, updated_by = 'operator' WHERE candidate_work_id = ?").bind(into, id),
+		env.DB.prepare("UPDATE works SET merged_into_work_id = ?, archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_by = 'operator' WHERE id = ?").bind(into, id),
+		audit("work", id, "merged", { into_work_id: into }), outbox("work", into),
+	]);
+	return json({ ok: true, merged_into_work_id: into });
+}
+
+async function patchEdition(request: Request, id: string): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body) return json({ error: "invalid_json" }, 400);
+	const sets: string[] = []; const values: unknown[] = [];
+	if (typeof body.label === "string" && body.label.trim()) { sets.push("label = ?"); values.push(body.label.trim()); }
+	if (body.total_episodes === null || (Number.isInteger(body.total_episodes) && Number(body.total_episodes) > 0)) { sets.push("total_episodes = ?"); values.push(body.total_episodes); }
+	if (typeof body.total_status === "string" && TOTAL_STATUSES.includes(body.total_status)) { sets.push("total_status = ?"); values.push(body.total_status); }
+	if (body.official_url === null || typeof body.official_url === "string") { sets.push("official_url = ?"); values.push(body.official_url); }
+	if (body.total_source_url === null || typeof body.total_source_url === "string") { sets.push("total_source_url = ?"); values.push(body.total_source_url); }
+	if (body.total_note === null || typeof body.total_note === "string") { sets.push("total_note = ?"); values.push(body.total_note); }
+	if (Number.isInteger(body.total_episodes)) sets.push("total_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
+	if (!sets.length) return json({ error: "no_changes" }, 400);
+	const result = await env.DB.prepare(
+		`UPDATE editions SET ${sets.join(", ")}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_by = 'operator', row_version = row_version + 1 WHERE id = ? AND archived_at IS NULL`,
+	).bind(...values, id).run();
+	if (!result.meta.changes) return json({ error: "not_found" }, 404);
+	await env.DB.batch([audit("edition", id, "updated", body), outbox("edition", id)]);
+	return json({ ok: true, edition_id: id });
+}
+
+async function createCycle(request: Request): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body || typeof body.work_id !== "string") return json({ error: "invalid_work_id" }, 400);
+	const status = typeof body.status === "string" ? body.status : "want";
+	if (!CYCLE_STATUSES.includes(status)) return json({ error: "invalid_status" }, 400);
+	if (status === "completed" && !validDate(body.completed_on)) return json({ error: "completed_on_required" }, 400);
+	const editionId = typeof body.edition_id === "string" ? body.edition_id : null;
+	const max = await env.DB.prepare(
+		"SELECT coalesce(max(cycle_no), 0) AS n FROM viewing_cycles WHERE work_id = ? AND coalesce(edition_id, '') = coalesce(?, '') AND archived_at IS NULL",
+	).bind(body.work_id, editionId).first<{ n: number }>();
+	const id = newId("cycle");
+	await env.DB.batch([
+		env.DB.prepare(
+			`INSERT INTO viewing_cycles (id, work_id, edition_id, cycle_no, status, current_episode_no, started_on, completed_on, rating, notes, created_by, updated_by)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator', 'operator')`,
+		).bind(id, body.work_id, editionId, (max?.n ?? 0) + 1, status,
+			Number.isInteger(body.current_episode_no) ? body.current_episode_no : null,
+			validDate(body.started_on) ? body.started_on : null,
+			validDate(body.completed_on) ? body.completed_on : null,
+			typeof body.rating === "number" ? body.rating : null,
+			typeof body.notes === "string" ? body.notes : null),
+		audit("viewing_cycle", id, "created", body), outbox("viewing_cycle", id),
+	]);
+	return json({ ok: true, cycle_id: id, cycle_no: (max?.n ?? 0) + 1 }, 201);
+}
+
+async function patchCycle(request: Request, id: string): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body) return json({ error: "invalid_json" }, 400);
+	const sets: string[] = []; const values: unknown[] = [];
+	if (typeof body.status === "string" && CYCLE_STATUSES.includes(body.status)) { sets.push("status = ?"); values.push(body.status); }
+	if (body.current_episode_no === null || Number.isInteger(body.current_episode_no)) { sets.push("current_episode_no = ?"); values.push(body.current_episode_no); }
+	if (body.started_on === null || validDate(body.started_on)) { sets.push("started_on = ?"); values.push(body.started_on); }
+	if (body.completed_on === null || validDate(body.completed_on)) { sets.push("completed_on = ?"); values.push(body.completed_on); }
+	if (body.rating === null || typeof body.rating === "number") { sets.push("rating = ?"); values.push(body.rating); }
+	if (body.notes === null || typeof body.notes === "string") { sets.push("notes = ?"); values.push(body.notes); }
+	if (body.archived === true) sets.push("archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
+	if (!sets.length) return json({ error: "no_changes" }, 400);
+	const result = await env.DB.prepare(
+		`UPDATE viewing_cycles SET ${sets.join(", ")}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_by = 'operator', row_version = row_version + 1 WHERE id = ? AND archived_at IS NULL`,
+	).bind(...values, id).run();
+	if (!result.meta.changes) return json({ error: "not_found" }, 404);
+	await env.DB.batch([audit("viewing_cycle", id, "updated", body), outbox("viewing_cycle", id)]);
+	return json({ ok: true, cycle_id: id });
+}
+
+async function createViewingEvent(request: Request): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body || typeof body.viewing_cycle_id !== "string") return json({ error: "invalid_viewing_cycle_id" }, 400);
+	const eventType = typeof body.event_type === "string" ? body.event_type : "note";
+	if (!["started", "progress", "completed", "manual_completed", "note"].includes(eventType)) return json({ error: "invalid_event_type" }, 400);
+	const id = newId("event");
+	await env.DB.batch([
+		env.DB.prepare(
+			`INSERT INTO viewing_events (id, viewing_cycle_id, event_type, dedupe_key, notes, created_by)
+			 VALUES (?, ?, ?, ?, ?, 'operator')`,
+		).bind(id, body.viewing_cycle_id, eventType,
+			typeof body.dedupe_key === "string" ? body.dedupe_key : null,
+			typeof body.notes === "string" ? body.notes : null),
+		audit("viewing_cycle", body.viewing_cycle_id, "event_created", body),
+		outbox("viewing_cycle", body.viewing_cycle_id),
+	]);
+	return json({ ok: true, event_id: id }, 201);
+}
+
+async function resolveFinal(request: Request, id: string): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const body = await readJson(request);
+	if (!body || !["final_confirmed", "not_final", "needs_research"].includes(String(body.status))) {
+		return json({ error: "invalid_status" }, 400);
+	}
+	const resolved = body.status === "needs_research" ? null : new Date().toISOString();
+	const result = await env.DB.prepare(
+		`UPDATE final_assessments SET status = ?, edition_id = coalesce(?, edition_id),
+		 evidence_json = coalesce(?, evidence_json), checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+		 resolved_at = ?, resolution_note = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+		 updated_by = 'operator', row_version = row_version + 1
+		 WHERE id = ? AND archived_at IS NULL`,
+	).bind(body.status,
+		typeof body.edition_id === "string" ? body.edition_id : null,
+		isRecord(body.evidence) ? JSON.stringify(body.evidence) : null,
+		resolved,
+		typeof body.resolution_note === "string" ? body.resolution_note : null,
+		id).run();
+	if (!result.meta.changes) return json({ error: "not_found" }, 404);
+	await env.DB.batch([audit("final_assessment", id, "resolved", body)]);
+	return json({ ok: true, final_assessment_id: id, status: body.status });
+}
+
 export default {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
@@ -428,6 +678,20 @@ export default {
 		if (request.method === "GET" && url.pathname === "/v1/candidates/final") {
 			return listFinalCandidates(request);
 		}
+		if (request.method === "GET" && url.pathname === "/v1/works") return searchWorks(request, url);
+		if (request.method === "POST" && url.pathname === "/v1/works") return createWork(request);
+		if (request.method === "POST" && url.pathname === "/v1/viewing-cycles") return createCycle(request);
+		if (request.method === "POST" && url.pathname === "/v1/viewing-events") return createViewingEvent(request);
+		const workMatch = url.pathname.match(/^\/v1\/works\/([^/]+)$/);
+		if (request.method === "PATCH" && workMatch) return patchWork(request, decodeURIComponent(workMatch[1]));
+		const mergeMatch = url.pathname.match(/^\/v1\/works\/([^/]+)\/merge$/);
+		if (request.method === "POST" && mergeMatch) return mergeWork(request, decodeURIComponent(mergeMatch[1]));
+		const editionMatch = url.pathname.match(/^\/v1\/editions\/([^/]+)$/);
+		if (request.method === "PATCH" && editionMatch) return patchEdition(request, decodeURIComponent(editionMatch[1]));
+		const cycleMatch = url.pathname.match(/^\/v1\/viewing-cycles\/([^/]+)$/);
+		if (request.method === "PATCH" && cycleMatch) return patchCycle(request, decodeURIComponent(cycleMatch[1]));
+		const finalMatch = url.pathname.match(/^\/v1\/final-assessments\/([^/]+)\/resolve$/);
+		if (request.method === "POST" && finalMatch) return resolveFinal(request, decodeURIComponent(finalMatch[1]));
 		return json({ error: "not_found" }, 404);
 	},
 } satisfies ExportedHandler;
