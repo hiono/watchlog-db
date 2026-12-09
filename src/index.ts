@@ -651,6 +651,129 @@ async function resolveFinal(request: Request, id: string): Promise<Response> {
 	return json({ ok: true, final_assessment_id: id, status: body.status });
 }
 
+
+async function exportJson(request: Request): Promise<Response> {
+	if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+	const rows = await env.DB.prepare(
+		`SELECT w.id AS work_id, w.media_type, w.canonical_title, w.original_title, w.first_release_year,
+		        e.id AS edition_id, e.label AS edition_label, e.total_episodes, e.total_status, e.official_url,
+		        vc.id AS cycle_id, vc.cycle_no, vc.status, vc.current_episode_no, vc.started_on, vc.completed_on, vc.rating, vc.notes
+		 FROM viewing_cycles vc
+		 JOIN works w ON w.id = vc.work_id
+		 LEFT JOIN editions e ON e.id = vc.edition_id
+		 WHERE vc.archived_at IS NULL AND w.archived_at IS NULL
+		 ORDER BY vc.completed_on, w.canonical_title, vc.cycle_no`,
+	).all();
+	return json({ ok: true, schema_name: "watchlog-db", db_schema_version: DB_SCHEMA_VERSION,
+		exported_at: new Date().toISOString(), count: rows.results.length, rows: rows.results });
+}
+
+
+// ---- viewer projection (scheduled, no operator client involved) ----
+async function viewerFetch(path: string, init: RequestInit): Promise<Row> {
+	const envRow = env as unknown as Row;
+	const response = await fetch(`https://api.notion.com${path}`, {
+		...init,
+		headers: {
+			authorization: `Bearer ${envRow.VIEWER_TOKEN}`,
+			"notion-version": "2025-09-03",
+			"content-type": "application/json",
+		},
+	});
+	const data = (await response.json()) as Row;
+	if (!response.ok) throw new Error(`viewer ${response.status}: ${JSON.stringify(data).slice(0, 300)}`);
+	return data;
+}
+function viewerProperties(row: Row): Row {
+	const text = (v: unknown) => [{ type: "text", text: { content: String(v) } }];
+	const p: Row = {
+		Title: { title: text(row.canonical_title) },
+		Media: { select: { name: row.media_type } },
+		Status: { select: { name: row.status } },
+		Cycle: { number: row.cycle_no },
+		"Work ID": { rich_text: text(row.work_id) },
+		"Cycle ID": { rich_text: text(row.cycle_id) },
+	};
+	if (row.edition_id) p["Edition ID"] = { rich_text: text(row.edition_id) };
+	if (row.current_episode_no !== null) p.Current = { number: row.current_episode_no };
+	if (row.total_episodes !== null) p.Total = { number: row.total_episodes };
+	if (row.official_url) p["Official URL"] = { url: row.official_url };
+	if (row.completed_on) p.Completed = { date: { start: row.completed_on } };
+	return p;
+}
+async function projectCycle(cycleId: string): Promise<void> {
+	const envRow = env as unknown as Row;
+	const row = await env.DB.prepare(
+		`SELECT w.id AS work_id, w.media_type, w.canonical_title, e.id AS edition_id,
+		        e.total_episodes, e.official_url, vc.id AS cycle_id, vc.cycle_no, vc.status,
+		        vc.current_episode_no, vc.completed_on
+		 FROM viewing_cycles vc JOIN works w ON w.id = vc.work_id
+		 LEFT JOIN editions e ON e.id = vc.edition_id
+		 WHERE vc.id = ? AND vc.archived_at IS NULL AND w.archived_at IS NULL`,
+	).bind(cycleId).first<Row>();
+	if (!row) return;
+	const found = await viewerFetch(`/v1/data_sources/${envRow.VIEWER_DATA_SOURCE_ID}/query`, {
+		method: "POST",
+		body: JSON.stringify({ filter: { property: "Cycle ID", rich_text: { equals: cycleId } }, page_size: 1 }),
+	});
+	const results = (found.results as Row[]) ?? [];
+	let pageId: string;
+	if (results.length) {
+		pageId = String(results[0].id);
+		await viewerFetch(`/v1/pages/${pageId}`, { method: "PATCH", body: JSON.stringify({ properties: viewerProperties(row) }) });
+	} else {
+		const created = await viewerFetch("/v1/pages", {
+			method: "POST",
+			body: JSON.stringify({ parent: { data_source_id: envRow.VIEWER_DATA_SOURCE_ID }, properties: viewerProperties(row) }),
+		});
+		pageId = String(created.id);
+	}
+	await env.DB.prepare(
+		`INSERT INTO projection_state (id, entity_type, entity_id, external_page_id, sync_status, last_synced_at, created_by, updated_by)
+		 VALUES (?, 'viewing_cycle', ?, ?, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'system', 'system')
+		 ON CONFLICT(entity_type, entity_id) WHERE archived_at IS NULL DO UPDATE SET
+		  external_page_id = excluded.external_page_id, sync_status = 'synced',
+		  last_synced_at = excluded.last_synced_at, last_error = NULL,
+		  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_by = 'system'`,
+	).bind(newId("proj"), cycleId, pageId).run();
+}
+async function runProjection(): Promise<{ processed: number; failed: number }> {
+	const envRow = env as unknown as Row;
+	if (!envRow.VIEWER_TOKEN || !envRow.VIEWER_DATA_SOURCE_ID) return { processed: 0, failed: 0 };
+	const events = await env.DB.prepare(
+		`SELECT id, entity_type, entity_id FROM outbox_events
+		 WHERE status IN ('pending', 'error') AND available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+		 ORDER BY created_at LIMIT 50`,
+	).all<Row>();
+	let processed = 0; let failed = 0;
+	for (const event of events.results) {
+		try {
+			let cycleIds: string[] = [];
+			if (event.entity_type === "viewing_cycle") cycleIds = [String(event.entity_id)];
+			else if (event.entity_type === "work" || event.entity_type === "edition") {
+				const col = event.entity_type === "work" ? "work_id" : "edition_id";
+				const rows = await env.DB.prepare(
+					`SELECT id FROM viewing_cycles WHERE ${col} = ? AND archived_at IS NULL`,
+				).bind(event.entity_id).all<Row>();
+				cycleIds = rows.results.map((r) => String(r.id));
+			}
+			for (const cycleId of cycleIds) await projectCycle(cycleId);
+			await env.DB.prepare(
+				`UPDATE outbox_events SET status = 'synced', processed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+				 attempt_count = attempt_count + 1, last_error = NULL, updated_by = 'system' WHERE id = ?`,
+			).bind(event.id).run();
+			processed += 1;
+		} catch (error) {
+			failed += 1;
+			await env.DB.prepare(
+				`UPDATE outbox_events SET status = 'error', attempt_count = attempt_count + 1,
+				 last_error = ?, available_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+5 minutes'), updated_by = 'system' WHERE id = ?`,
+			).bind(String(error).slice(0, 500), event.id).run();
+		}
+	}
+	return { processed, failed };
+}
+
 export default {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
@@ -692,6 +815,12 @@ export default {
 		if (request.method === "PATCH" && cycleMatch) return patchCycle(request, decodeURIComponent(cycleMatch[1]));
 		const finalMatch = url.pathname.match(/^\/v1\/final-assessments\/([^/]+)\/resolve$/);
 		if (request.method === "POST" && finalMatch) return resolveFinal(request, decodeURIComponent(finalMatch[1]));
+		if (request.method === "GET" && url.pathname === "/v1/export.json") return exportJson(request);
+		if (request.method === "POST" && url.pathname === "/v1/projection/run") {
+			if (!(await operator(request))) return json({ error: "unauthorized" }, 401);
+			return json({ ok: true, ...(await runProjection()) });
+		}
 		return json({ error: "not_found" }, 404);
 	},
+	async scheduled(): Promise<void> { await runProjection(); },
 } satisfies ExportedHandler;

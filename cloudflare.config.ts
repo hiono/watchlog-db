@@ -12,6 +12,9 @@ export default defineConfig({
 			OPERATOR_TOKEN: bindings.secret(),
 			INGEST_ACTOR: bindings.secret(),
 			INGEST_CLIENT_ID: bindings.secret(),
+			VIEWER_TOKEN: bindings.secret(),
+			VIEWER_DATA_SOURCE_ID: bindings.secret(),
 		},
+		triggers: [{ type: "scheduled", schedule: "*/5 * * * *" }],
 	},
 });
